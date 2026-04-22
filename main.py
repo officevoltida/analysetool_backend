@@ -61,7 +61,7 @@ MODE_KEY_MAP = {
     # energy_movement_totals key written by charge management
     "Batterie Feed-Shifting": "Batterie mit Lademanagement",
     # mode_battery_charge_management_only_prod  →  mode = "Only_Production_Feed_Shifting"
-    "Only_Production_Feed_Shifting": "Batterie mit Lademanagement",
+    "mode_fullpv": "Batterie mit Lademanagement",
     # mode_battery_peak_shaving  →  mode = "mode_battery_peak_shaving"
     "mode_battery_peak_shaving": "Batterie mit Peak Shaving",
     # energy_movement_totals key written by peak shaving

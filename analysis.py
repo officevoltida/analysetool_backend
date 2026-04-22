@@ -578,7 +578,7 @@ class VoltidaAnalysis:
             self.analysis_mode = "only_prod"
             print(f'Case "{mode}"', end=" ")
             print()
-            self.mode_only_prod(*args, **kwargs)
+            self.mode_fullpv(*args, **kwargs)
             print("abgeschlossen.")
         if mode == "Batterie mit Eigenverbrauchsoptimierung":
             self.analysis_mode = "battery_selfconsumption"
@@ -722,6 +722,266 @@ class VoltidaAnalysis:
 
         dict_results = {"15min": df_calc, "1m": fees_1m, "1y": fees_1y}
 
+        self.results_dict[mode] = dict_results
+        self.results_overview[mode] = self.costs_profits_fees_overview(dict_results)
+
+    def mode_fullpv(self, min_price=None, with_battery=False, start_soc=0.5):
+        """
+        Volleinspeisung – LP-Optimierung mit perfekter Voraussicht über das gesamte Jahresprofil.
+
+        Bildet vier Cases ab je nach Parameterkombination:
+
+        1. Alles einspeisen, egal welcher Preis:
+               mode_fullpv(min_price=None, with_battery=False)
+
+        2. Bei Negativpreis abregeln, sonst alles einspeisen:
+               mode_fullpv(min_price=0, with_battery=False)
+
+        3. Nur einspeisen wenn Preis >= min_price, sonst Energie verloren:
+               mode_fullpv(min_price=X, with_battery=False)
+
+        4. Batterie als Puffer: laden wenn Preis unter min_price,
+           einspeisen (PV direkt + Batterie) wenn Preis >= min_price,
+           bei Negativpreis und voller Batterie → abregeln:
+               mode_fullpv(min_price=X, with_battery=True, start_soc=0.5)
+
+        Parameter:
+            min_price:    Minimalpreis in €/MWh für Einspeisung.
+                          None = kein Schwellwert (immer einspeisen).
+                          0    = nur bei Negativpreis abregeln.
+                          X    = nur einspeisen wenn price_sell >= X €/MWh.
+            with_battery: True = Batterie als Puffer verwenden.
+            start_soc:    Start-SOC als Anteil [0..1] der Kapazität (nur relevant wenn with_battery=True).
+
+        Tracking-Spalten im df_calc:
+            pv_to_grid_kwh          direkte PV-Einspeisung ins Netz
+            battery_to_grid_kwh     Batterieentladung ins Netz
+            pv_to_battery_kwh       PV lädt Batterie
+            production_grid_kwh     Gesamteinspeisung (pv_to_grid + battery_to_grid)
+            consumption_grid_kwh    Netzbezug (bei Volleinspeisung immer 0)
+            curtailed_kwh           abgeregelte Energie (Produktion die weder eingespeist noch gespeichert wird)
+            capacity_kwh            SOC der Batterie je Slot (nur wenn with_battery=True)
+        """
+
+        # Mode-Name für results_dict
+        if with_battery and min_price is not None:
+            mode = f"mode_fullpv"
+            mode_label = f"Volleinspeisung mit Batterie (ab {min_price} €/MWh)"
+        elif with_battery:
+            mode = "mode_fullpv"
+            mode_label = "Volleinspeisung mit Batterie"
+        elif min_price is not None and min_price > 0:
+            mode = f"mode_fullpv"
+            mode_label = f"Volleinspeisung ab {min_price} €/MWh"
+        elif min_price == 0:
+            mode = "mode_fullpv"
+            mode_label = "Volleinspeisung (kein Negativpreis)"
+        else:
+            mode = "mode_fullpv"
+            mode_label = "Volleinspeisung Day-Ahead"
+
+        # ------------------------------------------------------------------
+        # Daten vorbereiten
+        # ------------------------------------------------------------------
+        idx = self.df_production.index
+        df_calc = pd.DataFrame(index=idx)
+
+        if isinstance(idx, pd.MultiIndex):
+            times = pd.DatetimeIndex(idx.get_level_values(0))
+        else:
+            times = pd.DatetimeIndex(idx)
+
+        prod = self.df_production["production_kwh"].to_numpy(dtype=float)
+        n = len(prod)
+
+        # Day-Ahead Verkaufspreise (€/MWh → €/kWh: durch 1000)
+        da = self.day_ahead_price[["price_buy", "price_sell"]].copy()
+        if len(da) < n:
+            raise ValueError(f"Day-Ahead Daten kürzer als Profil: {len(da)} < {n}")
+        if len(da) != n:
+            da = da.iloc[:n].copy()
+
+        price_sell = da["price_sell"].to_numpy(dtype=float)   # €/kWh
+
+        # Schwellwert von €/MWh in €/kWh umrechnen
+        min_price_kwh = float(min_price) / 1000.0 if min_price is not None else None
+
+        # ------------------------------------------------------------------
+        # CASE 1: Ohne Batterie – kein LP nötig, direkte Berechnung
+        # ------------------------------------------------------------------
+        if not with_battery:
+
+            # Export-Maske: in welchen Slots darf eingespeist werden?
+            if min_price_kwh is None:
+                # Alles einspeisen, egal welcher Preis
+                can_export = np.ones(n, dtype=bool)
+            else:
+                # Nur einspeisen wenn Preis >= Schwellwert
+                can_export = price_sell >= min_price_kwh
+
+            pv_to_grid   = np.where(can_export, prod, 0.0)
+            curtailed    = np.where(~can_export, prod, 0.0)
+
+            df_calc["production_grid_kwh"]   = pv_to_grid
+            df_calc["consumption_grid_kwh"]  = 0.0
+            df_calc["pv_to_grid_kwh"]        = pv_to_grid
+            df_calc["battery_to_grid_kwh"]   = 0.0
+            df_calc["pv_to_battery_kwh"]     = 0.0
+            df_calc["capacity_kwh"]          = 0.0
+            df_calc["curtailed_kwh"]         = curtailed
+
+        # ------------------------------------------------------------------
+        # CASE 2: Mit Batterie – LP-Optimierung
+        # ------------------------------------------------------------------
+        else:
+            try:
+                import cvxpy as cp
+            except Exception as e:
+                raise ImportError("cvxpy required: pip install cvxpy") from e
+
+            cap_max   = float(self.bess_capacity)
+            pmax_slot = float(self.bess_power) / 4.0   # kW → kWh/15min
+            if cap_max <= 0 or pmax_slot <= 0:
+                raise ValueError("Batteriekapazität und -leistung müssen > 0 sein.")
+
+            soc0 = float(start_soc) * cap_max if start_soc <= 1.0 else float(start_soc)
+            soc0 = min(max(soc0, 0.0), cap_max)
+
+            # Export-Maske: in welchen Slots ist Einspeisung erlaubt?
+            if min_price_kwh is None:
+                can_export = np.ones(n, dtype=bool)
+            else:
+                can_export = price_sell >= min_price_kwh
+
+            # Laden erlaubt wenn Preis nicht negativ (bei Negativpreis nur laden wenn Platz)
+            # → das regelt der Solver automatisch über die Zielfunktion
+
+            # CVXPY Variablen
+            pv_to_grid_v    = cp.Variable(n, nonneg=True)   # PV direkt ins Netz
+            pv_to_batt_v    = cp.Variable(n, nonneg=True)   # PV → Batterie
+            batt_to_grid_v  = cp.Variable(n, nonneg=True)   # Batterie → Netz
+            curtailed_v     = cp.Variable(n, nonneg=True)   # abgeregelte Energie
+            socv            = cp.Variable(n + 1)             # SOC-Verlauf
+
+            constraints = []
+
+            # SOC-Dynamik
+            constraints += [socv[0] == soc0]
+            constraints += [socv >= 0, socv <= cap_max]
+            constraints += [socv[1:] == socv[:-1] + pv_to_batt_v - batt_to_grid_v]
+
+            # PV-Energiebilanz je Slot: prod = pv_to_grid + pv_to_batt + curtailed
+            constraints += [pv_to_grid_v + pv_to_batt_v + curtailed_v == prod]
+
+            # Leistungsgrenzen Batterie
+            constraints += [pv_to_batt_v   <= pmax_slot]
+            constraints += [batt_to_grid_v <= pmax_slot]
+
+            # Schwellwert: kein Export in gesperrten Slots
+            # → pv_to_grid und batt_to_grid = 0 wenn can_export = False
+            blocked = ~can_export
+            if blocked.any():
+                constraints += [pv_to_grid_v[blocked]   == 0]
+                constraints += [batt_to_grid_v[blocked] == 0]
+
+            # Bei Negativpreis: Abregeln nur wenn Batterie voll
+            # → der Solver regelt das automatisch: er wird bei Negativpreis
+            #   nie freiwillig einspeisen (kostet Geld), lädt lieber die Batterie.
+            #   Wenn die Batterie voll ist kann er nicht mehr laden → curtailed steigt.
+            #   Curtailed hat keinen Preis in der Zielfunktion → wird nur genutzt wenn nötig.
+
+            # Zielfunktion: Erlös aus Einspeisung maximieren
+            # price_sell in €/kWh, bereits mit negativen Werten wenn Negativpreis
+            export_total    = pv_to_grid_v + batt_to_grid_v
+            erloes          = cp.sum(cp.multiply(price_sell, export_total))
+            cycling_penalty = 1e-4 * cp.sum(pv_to_batt_v + batt_to_grid_v)
+
+            obj = cp.Maximize(erloes - cycling_penalty)
+            prob = cp.Problem(obj, constraints)
+
+            print(f"  Starte LP-Optimierung Volleinspeisung ({mode_label})...", end=" ", flush=True)
+            try:
+                prob.solve(solver=cp.ECOS, verbose=False, max_iters=5000)
+            except Exception:
+                prob.solve(verbose=False)
+
+            if prob.status not in ("optimal", "optimal_inaccurate"):
+                raise ValueError(
+                    f"Volleinspeisung Optimierung fehlgeschlagen. Status: {prob.status}"
+                )
+            print(f"fertig (Status: {prob.status})")
+
+            # Ergebnisse extrahieren
+            pv_to_grid_val   = np.maximum(pv_to_grid_v.value,   0.0)
+            pv_to_batt_val   = np.maximum(pv_to_batt_v.value,   0.0)
+            batt_to_grid_val = np.maximum(batt_to_grid_v.value, 0.0)
+            curtailed_val    = np.maximum(curtailed_v.value,     0.0)
+            soc_val          = np.clip(socv.value, 0.0, cap_max)
+
+            df_calc["production_grid_kwh"]   = pv_to_grid_val + batt_to_grid_val
+            df_calc["consumption_grid_kwh"]  = 0.0
+            df_calc["pv_to_grid_kwh"]        = pv_to_grid_val
+            df_calc["battery_to_grid_kwh"]   = batt_to_grid_val
+            df_calc["pv_to_battery_kwh"]     = pv_to_batt_val
+            df_calc["capacity_kwh"]          = soc_val[1:]
+            df_calc["curtailed_kwh"]         = curtailed_val
+            df_calc["battery_charge_kwh"]    = pv_to_batt_val - batt_to_grid_val
+
+        # ------------------------------------------------------------------
+        # Downstream: Kosten & Gebühren
+        # ------------------------------------------------------------------
+        # consumption_pv_kwh = 0 bei Volleinspeisung (kein Eigenverbrauch)
+        df_calc["consumption_pv_kwh"]    = 0.0
+        df_calc["pv_to_load_kwh"]        = 0.0
+        df_calc["battery_to_load_kwh"]   = 0.0
+        df_calc["grid_to_load_kwh"]      = 0.0
+        df_calc["grid_to_battery_kwh"]   = 0.0
+
+        self.costs_profits_15min(df_calc)
+        df_calc = self.fees_15min(df_calc)
+        fees_1m = self.fees_1m(df_calc)
+        fees_1y = self.fees_1y(df_calc)
+
+        # ------------------------------------------------------------------
+        # Monatliche Peaks & Totals für Reporting
+        # ------------------------------------------------------------------
+        if isinstance(df_calc.index, pd.MultiIndex):
+            df_tmp = df_calc.copy()
+            df_tmp.index = pd.DatetimeIndex(df_tmp.index.get_level_values(0))
+        else:
+            df_tmp = df_calc
+
+        monthly_max_kw = (
+            df_tmp["production_grid_kwh"]
+            .groupby(pd.Grouper(freq="M"))
+            .max() * 4
+        )
+
+        total_pv_grid    = float(df_calc["pv_to_grid_kwh"].sum())
+        total_batt_grid  = float(df_calc["battery_to_grid_kwh"].sum())
+        total_pv_batt    = float(df_calc["pv_to_battery_kwh"].sum())
+        total_curtailed  = float(df_calc["curtailed_kwh"].sum())
+        total_production = float(prod.sum())
+
+        totals = {
+            "Gesamtproduktion PV":              f"{total_production:.0f} kWh",
+            "Direkte Einspeisung aus PV":        f"{total_pv_grid:.0f} kWh",
+            "Einspeisung aus Batterie":          f"{total_batt_grid:.0f} kWh",
+            "Gesamteinspeisung":                 f"{total_pv_grid + total_batt_grid:.0f} kWh",
+            "Batterie geladen aus PV":           f"{total_pv_batt:.0f} kWh",
+            "Abgeregelte Energie":               f"{total_curtailed:.0f} kWh",
+            "Abregelungsanteil":                 f"{(total_curtailed / total_production * 100) if total_production > 0 else 0:.1f} %",
+        }
+
+        if min_price is not None:
+            totals["Einspeisung Schwellwert"] = f"{min_price:.1f} €/MWh"
+
+        df_calc["profit_Verkauf_am_Standort_(GEA)"] = np.nan
+
+        self.energy_movement_totals[mode_label] = totals
+        self.energy_movement_max[mode] = monthly_max_kw
+
+        dict_results = {"15min": df_calc, "1m": fees_1m, "1y": fees_1y}
         self.results_dict[mode] = dict_results
         self.results_overview[mode] = self.costs_profits_fees_overview(dict_results)
 
@@ -3233,7 +3493,308 @@ class VoltidaAnalysis:
     def mode_battery_arbitrage(self):
         mode = "mode_battery_arbitrage"
 
-    def mode_battery_peak_shaving(self, peak_thresh_winter, peak_thresh_summer, start_soc: float = 0.0,
+    def mode_battery_peak_shaving(self, start_soc: float = 0.5):
+        """
+        Peak Shaving – vollständige Jahresoptimierung mit perfekter Voraussicht.
+
+        Keine Schwellwert-Eingabe mehr. Der Solver findet selbst das wirtschaftlich
+        optimale Peak-Niveau, indem er Leistungskosten und Energiekosten gemeinsam
+        minimiert (Option B).
+
+        Zielfunktion:
+            minimize: Leistungskosten (monatlich) + Energiekosten (Day-Ahead) + Cycling-Penalty
+
+        Leistungskosten je nach berechnungsgrundlage:
+            1 → Σ_m  peak_m              × (nnlp_m + fb_l_m) / 12
+            3 → Σ_m  top3_avg_m          × (nnlp_m + fb_l_m) / 12
+
+        Batterie-Modell (15-min Slots, 100% Wirkungsgrad):
+            g[t]   = base_import[t] + c_grid[t] - d[t]     tatsächlicher Netzimport
+            c_pv[t]                                          PV-Überschuss → Batterie
+            soc[t+1] = soc[t] + c_grid[t] + c_pv[t] - d[t]
+            0 ≤ soc[t] ≤ bess_capacity
+            0 ≤ c_grid[t] ≤ pmax_slot
+            0 ≤ c_pv[t]   ≤ base_export[t]
+            c_grid[t] + c_pv[t] ≤ pmax_slot
+            0 ≤ d[t]      ≤ pmax_slot
+            d[t] ≤ base_import[t] + c_grid[t]              kein Export ins Netz
+
+        start_soc: Startzustand [0..1] als Anteil der Kapazität (default 0.5)
+        """
+
+        mode = "mode_battery_peak_shaving"
+
+        if self.berechnungsgrundlage == 2:
+            raise ValueError(
+                "Peak Shaving Optimierung ist bei Berechnungsgrundlage 'Jahresvereinbarung' "
+                "nicht sinnvoll – die Leistungskosten sind fix und unabhängig vom tatsächlichen Peak. "
+                "Bitte Berechnungsgrundlage 1 (Monatsmaximum) oder 3 (Top-3-Mittel) wählen."
+            )
+
+        try:
+            import cvxpy as cp
+        except Exception as e:
+            raise ImportError("cvxpy required: pip install cvxpy") from e
+
+        # ------------------------------------------------------------------
+        # Daten vorbereiten
+        # ------------------------------------------------------------------
+        idx = self.df_production.index
+        df_calc = pd.DataFrame(index=idx)
+
+        if isinstance(idx, pd.MultiIndex):
+            times = pd.DatetimeIndex(idx.get_level_values(0))
+        else:
+            times = pd.DatetimeIndex(idx)
+
+        prod = self.df_production["production_kwh"].to_numpy(dtype=float)
+        cons = self.df_consumption["consumption_kwh"].to_numpy(dtype=float)
+        n = len(prod)
+
+        if len(cons) != n:
+            raise ValueError(f"Längenunterschied Produktion/Verbrauch: {n} vs {len(cons)}")
+
+        base_import = np.maximum(cons - prod, 0.0)   # kWh/Slot ohne Batterie
+        base_export = np.maximum(prod - cons, 0.0)   # PV-Überschuss ohne Batterie
+
+        # Day-Ahead Preise
+        da = self.day_ahead_price[["price_buy", "price_sell"]].copy()
+        if len(da) < n:
+            raise ValueError(f"Day-Ahead Daten kürzer als Profil: {len(da)} < {n}")
+        if len(da) != n:
+            da = da.iloc[:n].copy()
+        price_buy = da["price_buy"].to_numpy(dtype=float)
+
+        # Batterie-Parameter
+        cap_max  = float(self.bess_capacity)
+        pmax_slot = float(self.bess_power) / 4.0   # kW → kWh/15min
+        if cap_max <= 0 or pmax_slot <= 0:
+            raise ValueError("Batteriekapazität und -leistung müssen > 0 sein.")
+
+        # Start-SOC
+        soc0 = float(start_soc) * cap_max if start_soc <= 1.0 else float(start_soc)
+        soc0 = min(max(soc0, 0.0), cap_max)
+
+        # ------------------------------------------------------------------
+        # Monatsstruktur aufbauen
+        # ------------------------------------------------------------------
+        # Wir brauchen für jede Zeitstempel-Position den zugehörigen Monat
+        month_labels = times.to_period("M")
+        unique_months = month_labels.unique()
+        M = len(unique_months)
+
+        # Maske: welche Slots gehören zu welchem Monat (Liste von numpy Index-Arrays)
+        month_masks = [np.where(month_labels == m)[0] for m in unique_months]
+
+        # Netzkosten pro Monat aus Excel holen (zeitabhängig wegen 2026-Tarif)
+        month_ts = [pd.Timestamp(m.to_timestamp()) for m in unique_months]
+        nnlp_arr = np.array([
+            float(self.get_grid_costs("Netznutzungsleistungspreis", self.grid_level, self.location, ts=ts))
+            for ts in month_ts
+        ])
+        fb_l_arr = np.array([
+            float(self.get_grid_costs("Förderbeitrag-Leistung", self.grid_level, ts=ts))
+            for ts in month_ts
+        ])
+
+        # Kombinierter Leistungspreis pro Monat in €/kW (bereits /12 für Monatsanteil)
+        lp_arr = (nnlp_arr + fb_l_arr) / 12.0   # €/(kW·Monat)
+
+        # ------------------------------------------------------------------
+        # CVXPY Variablen
+        # ------------------------------------------------------------------
+        c_grid = cp.Variable(n, nonneg=True)   # Netz → Batterie
+        c_pv   = cp.Variable(n, nonneg=True)   # PV   → Batterie
+        d      = cp.Variable(n, nonneg=True)   # Batterie → Last
+        g      = cp.Variable(n, nonneg=True)   # tatsächlicher Netzimport
+        socv   = cp.Variable(n + 1)            # SOC-Verlauf
+
+        constraints = []
+
+        # SOC-Dynamik
+        constraints += [socv[0] == soc0]
+        constraints += [socv >= 0, socv <= cap_max]
+        constraints += [socv[1:] == socv[:-1] + c_grid + c_pv - d]
+
+        # Leistungsgrenzen
+        constraints += [c_grid <= pmax_slot]
+        constraints += [c_pv   <= base_export]
+        constraints += [c_grid + c_pv <= pmax_slot]
+        constraints += [d      <= pmax_slot]
+
+        # Netzimport-Bilanz
+        constraints += [g == base_import + c_grid - d]
+
+        # Kein Export ins Netz aus der Batterie
+        constraints += [d <= base_import + c_grid]
+
+        # ------------------------------------------------------------------
+        # Leistungskosten-Term je nach Berechnungsgrundlage
+        # ------------------------------------------------------------------
+        leistungskosten_terme = []
+
+        if self.berechnungsgrundlage == 1:
+            # Monatsmaximum: peak_m = max(g[t]) für t in Monat m
+            # Linearisierung: peak_m >= g[t] für alle t in Monat m
+            peak_vars = []
+            for mi, mask in enumerate(month_masks):
+                peak_m = cp.Variable(nonneg=True)
+                constraints += [g[mask] <= peak_m]
+                # peak_m in kWh/Slot → kW: × 4
+                leistungskosten_terme.append(peak_m * 4.0 * lp_arr[mi])
+                peak_vars.append(peak_m)
+
+        elif self.berechnungsgrundlage == 3:
+            # Top-3-Mittel: (s1 + s2 + s3) / 3 pro Monat
+            # LP-Formulierung via Threshold-Trick:
+            #   top3_avg = threshold + (1/3) * Σ_t max(g[t] - threshold, 0)
+            # äquivalent mit Hilfsvariablen u[t] >= 0:
+            #   top3_avg = threshold_m + (1/3) * Σ_t u[t]
+            #   u[t] >= g[t] - threshold_m
+            #   u[t] >= 0
+            peak_vars = []
+            for mi, mask in enumerate(month_masks):
+                nm = len(mask)
+                threshold_m = cp.Variable(nonneg=True)
+                u_m = cp.Variable(nm, nonneg=True)
+                constraints += [u_m >= g[mask] - threshold_m]
+                top3_avg_m = threshold_m + (1.0 / 3.0) * cp.sum(u_m)
+                # top3_avg_m in kWh/Slot → kW: × 4
+                leistungskosten_terme.append(top3_avg_m * 4.0 * lp_arr[mi])
+                peak_vars.append(top3_avg_m)
+
+        # ------------------------------------------------------------------
+        # Zielfunktion
+        # ------------------------------------------------------------------
+        energiekosten   = cp.sum(cp.multiply(price_buy, g))
+        leistungskosten = cp.sum(leistungskosten_terme)
+        cycling_penalty = 1e-4 * cp.sum(c_grid + c_pv + d)   # verhindert sinnlose Zyklen
+
+        obj = cp.Minimize(energiekosten + leistungskosten + cycling_penalty)
+        prob = cp.Problem(obj, constraints)
+
+        # ------------------------------------------------------------------
+        # Lösen
+        # ------------------------------------------------------------------
+        print("  Starte LP-Optimierung (ganzes Jahr)...", end=" ", flush=True)
+        try:
+            prob.solve(solver=cp.ECOS, verbose=False, max_iters=5000)
+        except Exception:
+            prob.solve(verbose=False)
+
+        if prob.status not in ("optimal", "optimal_inaccurate"):
+            raise ValueError(
+                f"Peak Shaving Optimierung fehlgeschlagen. Status: {prob.status}\n"
+                "Mögliche Ursache: Batterieleistung oder -kapazität zu niedrig."
+            )
+        print(f"fertig (Status: {prob.status})")
+
+        # ------------------------------------------------------------------
+        # Ergebnisse extrahieren
+        # ------------------------------------------------------------------
+        g_val      = np.maximum(g.value, 0.0)
+        cg_val     = np.maximum(c_grid.value, 0.0)
+        cpv_val    = np.maximum(c_pv.value, 0.0)
+        d_val      = np.maximum(d.value, 0.0)
+        soc_val    = np.clip(socv.value, 0.0, cap_max)
+
+        pv_to_load  = np.minimum(prod, cons)
+        pv_to_grid  = np.maximum(base_export - cpv_val, 0.0)
+
+        # ------------------------------------------------------------------
+        # df_calc befüllen
+        # ------------------------------------------------------------------
+        df_calc["production_kwh"]           = prod
+        df_calc["consumption_kwh"]          = cons
+        df_calc["consumption_surplus_kwh"]  = cons - prod
+
+        df_calc["pv_to_load_kwh"]           = pv_to_load
+        df_calc["pv_to_battery_kwh"]        = cpv_val
+        df_calc["pv_to_grid_kwh"]           = pv_to_grid
+        df_calc["production_grid_kwh"]      = pv_to_grid
+
+        df_calc["grid_to_battery_kwh"]      = cg_val
+        df_calc["grid_to_load_kwh"]         = np.maximum(g_val - cg_val, 0.0)
+        df_calc["battery_to_load_kwh"]      = d_val
+
+        df_calc["consumption_grid_kwh"]     = g_val
+        df_calc["battery_charge_kwh"]       = (cg_val + cpv_val) - d_val
+        df_calc["capacity_kwh"]             = soc_val[1:]
+
+        # Verletzungen (sollten bei optimal ~0 sein, zur Kontrolle)
+        if isinstance(df_calc.index, pd.MultiIndex):
+            df_tmp = df_calc.copy()
+            df_tmp.index = pd.DatetimeIndex(df_tmp.index.get_level_values(0))
+        else:
+            df_tmp = df_calc
+
+        # ------------------------------------------------------------------
+        # Peak-Werte für Reporting berechnen
+        # ------------------------------------------------------------------
+        monthly_max_kw = (
+            df_tmp["consumption_grid_kwh"]
+            .groupby(pd.Grouper(freq="M"))
+            .max() * 4
+        )
+
+        if self.berechnungsgrundlage == 3:
+            monthly_peak_reporting_kw = (
+                df_tmp["consumption_grid_kwh"]
+                .groupby(pd.Grouper(freq="M"))
+                .apply(lambda x: x.nlargest(3).mean()) * 4
+            )
+        else:
+            monthly_peak_reporting_kw = monthly_max_kw
+
+        # ------------------------------------------------------------------
+        # Downstream: Kosten & Gebühren
+        # ------------------------------------------------------------------
+        df_calc["consumption_pv_kwh"] = pv_to_load   # Kompatibilität
+
+        self.costs_profits_15min(df_calc)
+        df_calc = self.fees_15min(df_calc)
+        fees_1m = self.fees_1m(df_calc)
+        fees_1y = self.fees_1y(df_calc)
+
+        # ------------------------------------------------------------------
+        # Totals & Reporting
+        # ------------------------------------------------------------------
+        total_grid_import = float(df_calc["consumption_grid_kwh"].sum())
+        total_grid_export = float(df_calc["production_grid_kwh"].sum())
+        total_pv_self     = float(df_calc["consumption_pv_kwh"].sum())
+        total_grid_batt   = float(df_calc["grid_to_battery_kwh"].sum())
+        total_pv_batt     = float(df_calc["pv_to_battery_kwh"].sum())
+        total_batt_load   = float(df_calc["battery_to_load_kwh"].sum())
+
+        max_grid_kw    = float(df_calc["consumption_grid_kwh"].max()) * 4
+        avg_peak_kw    = float(monthly_peak_reporting_kw.mean())
+
+        totals = {
+            "Restbezug vom Netz":          f"{total_grid_import:.0f} kWh",
+            "Überschusseinspeisung PV":    f"{total_grid_export:.0f} kWh",
+            "Direktverbrauch aus PV":      f"{total_pv_self:.0f} kWh",
+            "Batterie laden aus Netz":     f"{total_grid_batt:.0f} kWh",
+            "Batterie laden aus PV":       f"{total_pv_batt:.0f} kWh",
+            "Batterie Entladung":          f"{total_batt_load:.0f} kWh",
+            "Max. Netzimport (kW)":        f"{max_grid_kw:.1f} kW",
+            "Ø monatl. Peak (kW)":         f"{avg_peak_kw:.1f} kW",
+            "Berechnungsgrundlage":        f"{'Monatsmaximum' if self.berechnungsgrundlage == 1 else 'Top-3-Mittel'}",
+        }
+
+        df_calc["profit_Verkauf_am_Standort_(GEA)"] = np.nan
+        df_calc.iloc[0, df_calc.columns.get_loc("profit_Verkauf_am_Standort_(GEA)")] = (
+            total_pv_self * self.price_sell_gea
+        )
+
+        self.energy_movement_totals["Peak Shaving"] = totals
+        self.energy_movement_max[mode] = monthly_max_kw
+
+        dict_results = {"15min": df_calc, "1m": fees_1m, "1y": fees_1y}
+        self.results_dict[mode] = dict_results
+        self.results_overview[mode] = self.costs_profits_fees_overview(dict_results)
+
+
+    def mode_battery_peak_shaving_prev_adrian(self, peak_thresh_winter, peak_thresh_summer, start_soc: float = 0.0,
                                   horizon_days: int = 2):
         """
         Peak shaving with day-ahead price optimized charging.
